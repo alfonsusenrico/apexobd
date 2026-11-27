@@ -155,7 +155,14 @@ object TripCardRenderer {
             .include(LatLng((maxLat + latPad).coerceIn(-85.0, 85.0), (maxLon + lonPad).coerceIn(-180.0, 180.0)))
             .build()
 
-        val styleJson = OfflineMapManager.buildRoadsMaskStyleJson(activePmtilesPath, mainRoadsOnly = mainRoadsOnly)
+        val pinnedTemplate = withContext(Dispatchers.IO) {
+            OfflineMapManager.resolveDominantOfflineTileTemplate(context)
+        }
+        val styleJson = OfflineMapManager.buildRoadsMaskStyleJson(
+            activePmtilesPath,
+            mainRoadsOnly = mainRoadsOnly,
+            pinnedTileTemplate = pinnedTemplate
+        )
 
         val rawCapture = withTimeoutOrNull(4500L) {
             withContext(Dispatchers.Main) {

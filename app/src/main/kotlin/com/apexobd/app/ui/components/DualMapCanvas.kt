@@ -54,6 +54,8 @@ import com.apexobd.app.data.prefs.MapProvider
 import com.apexobd.app.data.prefs.MapStylePreset
 import com.apexobd.app.platform.OfflineMapManager
 import com.apexobd.app.ui.theme.TorqueEvoColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.maplibre.android.MapLibre
 import org.maplibre.android.camera.CameraPosition
 import org.maplibre.android.camera.CameraUpdateFactory
@@ -515,7 +517,14 @@ private fun MapLibreLayer(
         val builder = if (validPmtiles != null) {
             Style.Builder().fromJson(OfflineMapManager.buildPmtilesStyleJson(validPmtiles, mapStylePreset))
         } else {
-            Style.Builder().fromUri(remoteUrl)
+            val pinnedStyleJson = withContext(Dispatchers.IO) {
+                OfflineMapManager.resolvePinnedOfflineStyleJson(context, remoteUrl)
+            }
+            if (pinnedStyleJson != null) {
+                Style.Builder().fromJson(pinnedStyleJson)
+            } else {
+                Style.Builder().fromUri(remoteUrl)
+            }
         }
         mlMap.setStyle(builder) { style ->
             attachRouteAndPuckLayers(style, mapStylePreset, mapCursorStyle, highContrastRoads)
