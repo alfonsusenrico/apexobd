@@ -612,4 +612,60 @@ class TelemetryCalculatorTest {
         // Usable fuel = 30.0 - 4.5 (10% reserve) = 25.5 L -> 25.5 * 10.2 = 260.1 km
         assertEquals(25.5 * 10.2, snap.estimatedRangeKm ?: -1.0, 0.5)
     }
+
+    @Test
+    fun `TripRunCalculator freezes avgKpl when OBD is disconnected so GPS-only miles do not inflate KPL`() {
+        // Leg 1 with OBD connected: 5.0 km on 0.5 L -> 10.0 km/L
+        val withObd = TripRunCalculator.computeStep(
+            previousDistanceKm = 4.8,
+            gpsDeltaKm = 0.2,
+            gpsHasRealFix = true,
+            msSinceLastGpsMovement = 250L,
+            useSimulator = false,
+            speedKmh = 40.0,
+            dtMs = 250L,
+            elapsedMs = 600_000L,
+            fuelDeltaLiters = 0.5,
+            previousFuelDistanceKm = 4.8,
+            trackFuelEconomy = true
+        )
+        assertEquals(5.0, withObd.distanceKm, 0.001)
+        assertEquals(5.0, withObd.fuelDistanceKm, 0.001)
+        assertEquals(10.0, withObd.avgKpl ?: -1.0, 0.01)
+
+        // Leg 2 with OBD unplugged: GPS adds 0.3 km while fuel stays at 0.5 L -> distance grows, KPL stays frozen at 10.0
+        val unplugged = TripRunCalculator.computeStep(
+            previousDistanceKm = withObd.distanceKm,
+            gpsDeltaKm = 0.3,
+            gpsHasRealFix = true,
+            msSinceLastGpsMovement = 250L,
+            useSimulator = false,
+            speedKmh = 45.0,
+            dtMs = 250L,
+            elapsedMs = 620_000L,
+            fuelDeltaLiters = 0.5,
+            previousFuelDistanceKm = withObd.fuelDistanceKm,
+            trackFuelEconomy = false
+        )
+        assertEquals(5.3, unplugged.distanceKm, 0.001)
+        assertEquals(5.0, unplugged.fuelDistanceKm, 0.001)
+        assertEquals(10.0, unplugged.avgKpl ?: -1.0, 0.01)
+
+        // GPS-only trip started without OBD -> avgKpl stays null
+        val gpsOnly = TripRunCalculator.computeStep(
+            previousDistanceKm = 0.0,
+            gpsDeltaKm = 0.25,
+            gpsHasRealFix = true,
+            msSinceLastGpsMovement = 250L,
+            useSimulator = false,
+            speedKmh = 35.0,
+            dtMs = 250L,
+            elapsedMs = 30_000L,
+            fuelDeltaLiters = 0.0,
+            previousFuelDistanceKm = 0.0,
+            trackFuelEconomy = false
+        )
+        assertEquals(0.25, gpsOnly.distanceKm, 0.001)
+        org.junit.Assert.assertNull(gpsOnly.avgKpl)
+    }
 }

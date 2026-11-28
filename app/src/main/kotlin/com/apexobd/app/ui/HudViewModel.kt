@@ -1632,6 +1632,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
             // Start the active leg sub-record (Leg 1 on fresh start, or Leg N+1 on resume)
             var segStartedAtMs = nowInitMs
             var segStartDistKm = currentTrip.distanceKm
+            var segStartFuelDistKm = currentTrip.fuelDistanceKm
             var segStartFuelL = accumulatedFuelL
             var segStartElapsedMs = activeElapsedMs
             var segMaxSpeed = 0.0
@@ -1663,13 +1664,14 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (currentSegmentRowId > 0L) {
                     val segDist = (currentTrip.distanceKm - segStartDistKm).coerceAtLeast(0.0)
+                    val segFuelDist = (currentTrip.fuelDistanceKm - segStartFuelDistKm).coerceAtLeast(0.0)
                     val segFuel = (currentTrip.fuelUsedLiters - segStartFuelL).coerceAtLeast(0.0)
                     val segDurSec = ((activeElapsedMs - segStartElapsedMs).coerceAtLeast(0L)) / 1000L
                     val segAvgSpd = if (segDurSec > 0L && segDist > 0.01) {
                         (segDist / (segDurSec / 3600.0)).coerceIn(0.0, 400.0)
                     } else 0.0
                     val segAvgKpl = if (segFuel > 0.002) {
-                        (segDist / segFuel).coerceIn(0.0, 99.99)
+                        (segFuelDist / segFuel).coerceIn(0.0, 99.99)
                     } else 0.0
                     tripDao.updateSegment(
                         TripSegmentEntity(
@@ -1731,7 +1733,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                                 speedKmh = 0.0,
                                 dtMs = 0L,
                                 elapsedMs = activeElapsedMs,
-                                fuelDeltaLiters = accumulatedFuelL
+                                fuelDeltaLiters = accumulatedFuelL,
+                                previousFuelDistanceKm = currentTrip.fuelDistanceKm,
+                                trackFuelEconomy = false
                             ).copy(
                                 isPaused = true,
                                 segmentCount = totalSegmentsCount,
@@ -1759,6 +1763,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                         segmentFuelBaseline = curTotalFuel
                         segStartedAtMs = nowMs
                         segStartDistKm = currentTrip.distanceKm
+                        segStartFuelDistKm = currentTrip.fuelDistanceKm
                         segStartFuelL = accumulatedFuelL
                         segStartElapsedMs = activeElapsedMs
                         segMaxSpeed = 0.0
@@ -1801,6 +1806,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                     } else null
                     prevGps = gps
 
+                    val obdFuelActive = _connectionState.value is ConnectionState.Connected && !settings.value.pauseFuelCalculation
                     val totalFuelUsed = accumulatedFuelL + (curTotalFuel - segmentFuelBaseline).coerceAtLeast(0.0)
                     currentTrip = TripRunCalculator.computeStep(
                         previousDistanceKm = currentTrip.distanceKm,
@@ -1811,7 +1817,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                         speedKmh = speed,
                         dtMs = dtMs,
                         elapsedMs = activeElapsedMs,
-                        fuelDeltaLiters = totalFuelUsed
+                        fuelDeltaLiters = totalFuelUsed,
+                        previousFuelDistanceKm = currentTrip.fuelDistanceKm,
+                        trackFuelEconomy = obdFuelActive
                     ).copy(
                         isPaused = false,
                         segmentCount = totalSegmentsCount,
@@ -1860,7 +1868,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                         speedKmh = 0.0,
                         dtMs = 0L,
                         elapsedMs = activeElapsedMs.coerceAtLeast(0L),
-                        fuelDeltaLiters = finalFuel
+                        fuelDeltaLiters = finalFuel,
+                        previousFuelDistanceKm = currentTrip.fuelDistanceKm,
+                        trackFuelEconomy = false
                     ).copy(
                         isRecording = !explicitlyEnded,
                         isPaused = !explicitlyEnded,

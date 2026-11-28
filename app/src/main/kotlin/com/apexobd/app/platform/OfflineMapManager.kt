@@ -6,6 +6,8 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import java.io.ByteArrayInputStream
 import java.util.zip.GZIPInputStream
+import java.util.zip.Inflater
+import java.util.zip.InflaterInputStream
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -609,15 +611,41 @@ class OfflineMapManager(context: Context) {
                 if (!c.moveToFirst()) return@use null
                 val rawBytes = c.getBlob(0) ?: return@use null
                 val compressed = c.getInt(1) != 0
-                val bytes = if (compressed) {
-                    runCatching {
-                        GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
-                    }.getOrDefault(rawBytes)
-                } else {
-                    rawBytes
-                }
+                val bytes = decompressResourceBytes(rawBytes, compressed)
                 bytes.toString(Charsets.UTF_8).takeIf { it.isNotBlank() }
             }
+        }
+
+        /**
+         * Decompresses MapLibre `mbgl-offline.db` `resources.data` blobs. MapLibre's native
+         * `mbgl::util::compress` writes standard ZLIB (`0x78 ...`), while some HTTP caches store
+         * GZIP (`0x1F 0x8B`); detecting the stream framing handles both cleanly.
+         */
+        internal fun decompressResourceBytes(rawBytes: ByteArray, compressed: Boolean): ByteArray {
+            if (!compressed || rawBytes.size < 2) return rawBytes
+            val isGzip = rawBytes[0] == 0x1F.toByte() && rawBytes[1] == 0x8B.toByte()
+            if (isGzip) {
+                runCatching {
+                    return GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+                }
+            }
+            runCatching {
+                return InflaterInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+            }
+            if (!isGzip) {
+                runCatching {
+                    return GZIPInputStream(ByteArrayInputStream(rawBytes)).use { it.readBytes() }
+                }
+            }
+            runCatching {
+                val rawInflater = Inflater(true)
+                return try {
+                    InflaterInputStream(ByteArrayInputStream(rawBytes), rawInflater).use { it.readBytes() }
+                } finally {
+                    rawInflater.end()
+                }
+            }
+            return rawBytes
         }
 
         /**

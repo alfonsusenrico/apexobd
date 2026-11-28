@@ -116,6 +116,10 @@ class FuelEconomyTracker {
         estimatedFuelLiters = clamped
     }
 
+    fun clearLastUpdateTimestamp() {
+        lastUpdateMs = 0L
+    }
+
     fun resetSession() {
         totalDistanceKm = 0.0
         roadDistanceKm = 0.0
@@ -231,7 +235,7 @@ class FuelEconomyTracker {
             if (dDistKm > 0.0) {
                 allTimeOdometerKm += dDistKm
             }
-            if ((rpm ?: 0.0) > 200.0 || profile.fuelType == FuelType.ELECTRIC) {
+            if (!paused && ((rpm ?: 0.0) > 200.0 || profile.fuelType == FuelType.ELECTRIC)) {
                 estimatedFuelLiters = (estimatedFuelLiters - dFuelL).coerceIn(0.0, profile.tankCapacityLiters)
             }
 
@@ -850,6 +854,7 @@ data class TripRunMetrics(
     val isRecording: Boolean = false,
     val isPaused: Boolean = false,
     val distanceKm: Double = 0.0,
+    val fuelDistanceKm: Double = distanceKm,
     val fuelUsedLiters: Double = 0.0,
     val elapsedSec: Long = 0L,
     val avgKpl: Double? = null,
@@ -876,7 +881,9 @@ object TripRunCalculator {
         speedKmh: Double,
         dtMs: Long,
         elapsedMs: Long,
-        fuelDeltaLiters: Double
+        fuelDeltaLiters: Double,
+        previousFuelDistanceKm: Double = previousDistanceKm,
+        trackFuelEconomy: Boolean = true
     ): TripRunMetrics {
         val dtSafe = dtMs.coerceIn(0L, 5_000L)
         val distInc = when {
@@ -891,6 +898,7 @@ object TripRunCalculator {
             else -> 0.0
         }
         val nextDist = (previousDistanceKm + distInc).coerceAtLeast(0.0)
+        val nextFuelDist = (previousFuelDistanceKm + if (trackFuelEconomy) distInc else 0.0).coerceAtLeast(0.0)
         val nextFuel = fuelDeltaLiters.coerceAtLeast(0.0)
         val safeElapsedMs = elapsedMs.coerceAtLeast(0L)
         val elapsedHours = safeElapsedMs / 3_600_000.0
@@ -900,7 +908,7 @@ object TripRunCalculator {
             0.0
         }
         val avgKpl = if (nextFuel > 0.002) {
-            (nextDist / nextFuel).coerceIn(0.0, 99.99)
+            (nextFuelDist / nextFuel).coerceIn(0.0, 99.99)
         } else {
             null
         }
@@ -908,6 +916,7 @@ object TripRunCalculator {
             activeOrCompleted = true,
             isRecording = true,
             distanceKm = nextDist,
+            fuelDistanceKm = nextFuelDist,
             fuelUsedLiters = nextFuel,
             elapsedSec = safeElapsedMs / 1_000L,
             avgKpl = avgKpl,
