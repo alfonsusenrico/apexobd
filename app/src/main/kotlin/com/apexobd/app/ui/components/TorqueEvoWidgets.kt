@@ -1145,6 +1145,7 @@ fun MiniMapWidget(
     highContrastRoads: Boolean = true,
     isRecording: Boolean,
     isPaused: Boolean = false,
+    canRecord: Boolean = true,
     recordingStatusLabel: String? = null,
     onToggleRecord: () -> Unit,
     onTogglePauseResume: (() -> Unit)? = null,
@@ -1246,12 +1247,23 @@ fun MiniMapWidget(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (isRecording && onTogglePauseResume != null) {
-                val pauseColor = if (isPaused) palette.accent else TorqueEvoColors.WarnAmber
+                val resumeBlocked = isPaused && !canRecord
+                val pauseColor = when {
+                    resumeBlocked -> Color(0xFF64748B)
+                    isPaused -> palette.accent
+                    else -> TorqueEvoColors.WarnAmber
+                }
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(if (isPaused) Color(0xE0091D30) else Color(0xE01F1405))
+                        .background(
+                            when {
+                                resumeBlocked -> Color(0xCC0A0D14)
+                                isPaused -> Color(0xE0091D30)
+                                else -> Color(0xE01F1405)
+                            }
+                        )
                         .border(width = 2.dp, color = pauseColor, shape = CircleShape)
                         .semantics {
                             contentDescription = if (isPaused) "Resume Run" else "Pause Run"
@@ -1288,18 +1300,33 @@ fun MiniMapWidget(
                 }
             }
 
+            val startBlocked = !isRecording && !canRecord
             Box(
                 modifier = Modifier
                     .size(38.dp)
                     .clip(CircleShape)
-                    .background(if (isRecording) Color(0xE0180909) else Color(0xD90A0D14))
+                    .background(
+                        when {
+                            isRecording -> Color(0xE0180909)
+                            startBlocked -> Color(0xB00A0D14)
+                            else -> Color(0xD90A0D14)
+                        }
+                    )
                     .border(
                         width = 2.dp,
-                        color = if (isRecording) Color(0xFFEF4444) else Color(0xE6FFFFFF),
+                        color = when {
+                            isRecording -> Color(0xFFEF4444)
+                            startBlocked -> Color(0x55FFFFFF)
+                            else -> Color(0xE6FFFFFF)
+                        },
                         shape = CircleShape
                     )
                     .semantics {
-                        contentDescription = if (isRecording) "End Recording" else "Record Run"
+                        contentDescription = when {
+                            isRecording -> "End Recording"
+                            startBlocked -> "Connect OBD-II Adapter to Record"
+                            else -> "Record Run"
+                        }
                     }
                     .clickable(role = Role.Button, onClick = onToggleRecord),
                 contentAlignment = Alignment.Center
@@ -1316,7 +1343,7 @@ fun MiniMapWidget(
                         modifier = Modifier
                             .size(16.dp)
                             .clip(CircleShape)
-                            .background(Color(0xFFEF4444))
+                            .background(if (startBlocked) Color(0xFF64748B) else Color(0xFFEF4444))
                     )
                 }
             }
@@ -1545,6 +1572,7 @@ fun PerfTimerWidget(
 fun DataLoggerWidget(
     isRecording: Boolean,
     isPaused: Boolean = false,
+    canRecord: Boolean = true,
     segmentCount: Int = 1,
     latestSampleCount: Int,
     onToggleRecord: () -> Unit,
@@ -1572,8 +1600,10 @@ fun DataLoggerWidget(
             )
             Text(
                 text = when {
+                    isRecording && isPaused && !canRecord -> "PAUSED · NO OBD"
                     isRecording && isPaused -> "PAUSED$legBadge ($latestSampleCount pts)"
                     isRecording -> "REC$legBadge ($latestSampleCount pts)"
+                    !canRecord -> "OBD Required"
                     else -> "Ready"
                 },
                 fontSize = 12.sp,
@@ -1581,6 +1611,7 @@ fun DataLoggerWidget(
                 color = when {
                     isRecording && isPaused -> TorqueEvoColors.WarnAmber
                     isRecording -> TorqueEvoColors.NominalGreen
+                    !canRecord -> TorqueEvoColors.TextSecondary
                     else -> palette.textPrimary
                 },
                 maxLines = 1,
@@ -1589,30 +1620,44 @@ fun DataLoggerWidget(
         }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             if (isRecording && onTogglePauseResume != null) {
+                val resumeBlocked = isPaused && !canRecord
                 Text(
                     text = if (isPaused) "Resume" else "Pause",
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    color = Color.Black,
+                    color = if (resumeBlocked) Color(0xFF94A3B8) else Color.Black,
                     maxLines = 1,
                     softWrap = false,
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
-                        .background(if (isPaused) TorqueEvoColors.ElectricBlue else TorqueEvoColors.WarnAmber)
+                        .background(
+                            when {
+                                resumeBlocked -> Color(0xFF334155)
+                                isPaused -> TorqueEvoColors.ElectricBlue
+                                else -> TorqueEvoColors.WarnAmber
+                            }
+                        )
                         .clickable { onTogglePauseResume() }
                         .padding(horizontal = 8.dp, vertical = 5.dp)
                 )
             }
+            val startBlocked = !isRecording && !canRecord
             Text(
                 text = if (isRecording) "Stop" else "Start Run",
                 fontSize = 10.sp,
                 fontWeight = FontWeight.Bold,
-                color = Color.White,
+                color = if (startBlocked) Color(0xFF94A3B8) else Color.White,
                 maxLines = 1,
                 softWrap = false,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(if (isRecording) Color(0xFFDC2626) else Color(0xFF16A34A))
+                    .background(
+                        when {
+                            isRecording -> Color(0xFFDC2626)
+                            startBlocked -> Color(0xFF334155)
+                            else -> Color(0xFF16A34A)
+                        }
+                    )
                     .clickable { onToggleRecord() }
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             )

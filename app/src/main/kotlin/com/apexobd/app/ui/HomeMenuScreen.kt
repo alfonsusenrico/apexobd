@@ -370,15 +370,22 @@ fun HomeMenuScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            val resumeBlocked = isRecordingPaused && connectionState !is ConnectionState.Connected
                             Text(
                                 text = if (isRecordingPaused) "▶ Resume Leg ${tripRunMetrics.currentSegmentIndex + 1}" else "⏸ Pause",
                                 fontSize = 10.5.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                color = Color.Black,
+                                color = if (resumeBlocked) Color(0xFF94A3B8) else Color.Black,
                                 maxLines = 1,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(6.dp))
-                                    .background(if (isRecordingPaused) TorqueEvoColors.ElectricBlue else TorqueEvoColors.WarnAmber)
+                                    .background(
+                                        when {
+                                            resumeBlocked -> Color(0xFF334155)
+                                            isRecordingPaused -> TorqueEvoColors.ElectricBlue
+                                            else -> TorqueEvoColors.WarnAmber
+                                        }
+                                    )
                                     .clickable { viewModel.togglePauseResumeRecording() }
                                     .padding(horizontal = 10.dp, vertical = 5.dp)
                             )

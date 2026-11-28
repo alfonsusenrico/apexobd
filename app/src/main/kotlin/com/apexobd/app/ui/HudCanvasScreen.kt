@@ -1645,6 +1645,8 @@ private fun RenderWidgetContent(
             val gps by viewModel.locationTracker.gps.collectAsStateWithLifecycle()
             val tripState by viewModel.tripRunMetrics.collectAsStateWithLifecycle()
             val isGpsEnabled by viewModel.locationTracker.isGpsEnabled.collectAsStateWithLifecycle()
+            val connState by viewModel.connectionState.collectAsStateWithLifecycle()
+            val obdConnected = connState is ConnectionState.Connected
             val recLabel = if (isRecording) {
                 val clock = TripRunCalculator.formatDurationClock(tripState.elapsedSec)
                 val (dVal, dUnit) = viewModel.convertForDisplay(
@@ -1654,7 +1656,12 @@ private fun RenderWidgetContent(
                 )
                 val distTxt = dVal?.let { "%.1f %s".format(it, dUnit) } ?: "0.0 $dUnit"
                 val legSuffix = if (tripState.segmentCount > 1) " · Leg ${tripState.currentSegmentIndex}" else ""
-                "${if (isRecordingPaused) "PAUSED" else "REC"}$legSuffix · $clock · $distTxt"
+                val badge = when {
+                    isRecordingPaused && !obdConnected -> "PAUSED (NO OBD)"
+                    isRecordingPaused -> "PAUSED"
+                    else -> "REC"
+                }
+                "$badge$legSuffix · $clock · $distTxt"
             } else null
             MiniMapWidget(
                 gps = gps,
@@ -1666,6 +1673,7 @@ private fun RenderWidgetContent(
                 highContrastRoads = activeSettings.highContrastMapRoads,
                 isRecording = isRecording,
                 isPaused = isRecordingPaused,
+                canRecord = obdConnected,
                 recordingStatusLabel = recLabel,
                 onToggleRecord = onToggleRecord,
                 onTogglePauseResume = onTogglePauseResume,
@@ -1706,10 +1714,12 @@ private fun RenderWidgetContent(
             val sessions by viewModel.tripSessions.collectAsStateWithLifecycle()
             val tripState by viewModel.tripRunMetrics.collectAsStateWithLifecycle()
             val activeSegments by viewModel.activeRunSegments.collectAsStateWithLifecycle()
+            val connState by viewModel.connectionState.collectAsStateWithLifecycle()
             val activeSamples = activeSegments.sumOf { it.sampleCount }
             DataLoggerWidget(
                 isRecording = isRecording,
                 isPaused = isRecordingPaused,
+                canRecord = connState is ConnectionState.Connected,
                 segmentCount = tripState.currentSegmentIndex,
                 latestSampleCount = if (isRecording) activeSamples else (sessions.firstOrNull()?.sampleCount ?: 0),
                 onToggleRecord = onToggleRecord,

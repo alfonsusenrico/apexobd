@@ -395,6 +395,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     private val _isRecordingPaused = MutableStateFlow(false)
     val isRecordingPaused: StateFlow<Boolean> = _isRecordingPaused.asStateFlow()
 
+    @Volatile
+    private var autoPausedByObdDisconnect = false
+
     private val smootherSession = TelemetryDisplaySmoother.AdaptiveSession()
 
     private val _ecuExplorerValues = MutableStateFlow<Map<String, Double>>(emptyMap())
@@ -566,9 +569,10 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                 Triple(active to needsLocationFgs, rec to paused, conn to st.adapterDetailedEndpoint())
             }.collect { (activeAndLoc, recAndPaused, pair) ->
                 val (active, needsLocationFgs) = activeAndLoc
-                if (!active) return@collect
                 val (rec, paused) = recAndPaused
                 val (conn, endpoint) = pair
+                locationTracker.setTrailRecordingEnabled(rec && !paused && canRecordWithObdState(conn))
+                if (!active) return@collect
                 val (title, text) = buildBackgroundNotificationText(conn, rec, endpoint, isRecordingPaused = paused)
                 LoggingForegroundService.updateIfRunning(
                     context = getApplication(),
@@ -753,7 +757,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
             withContext(NonCancellable) {
                 if (_isRecording.value) {
                     // Pause and checkpoint the active run rather than terminating it so the user can resume later
+                    autoPausedByObdDisconnect = false
                     _isRecordingPaused.value = true
+                    locationTracker.setTrailRecordingEnabled(false)
                     endRecordingRequested = false
                     val job = loggingJob
                     loggingJob = null
@@ -1038,6 +1044,17 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                 newEngine.connectionState.collect { st ->
                     if (st !is ConnectionState.Connected) {
                         connectedDiscoveryVehicleId = null
+                        locationTracker.setTrailRecordingEnabled(false)
+                        if (_isRecording.value && !_isRecordingPaused.value) {
+                            autoPausedByObdDisconnect = true
+                            _isRecordingPaused.value = true
+                        }
+                    } else if (_isRecording.value && _isRecordingPaused.value && autoPausedByObdDisconnect) {
+                        autoPausedByObdDisconnect = false
+                        _isRecordingPaused.value = false
+                        if (loggingJob?.isActive != true) {
+                            activeSessionId?.let { resumeRestoredRecording(it) }
+                        }
                     }
                     _connectionState.value = st
                 }
@@ -1475,6 +1492,15 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     fun togglePauseResumeRecording() {
         if (!_isRecording.value) return
         val willPause = !_isRecordingPaused.value
+        if (!willPause && !canRecordWithObdState(_connectionState.value)) {
+            Toast.makeText(
+                getApplication(),
+                "Connect OBD-II adapter to resume recording",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        autoPausedByObdDisconnect = false
         _isRecordingPaused.value = willPause
         if (!willPause) {
             // Resuming: if the recording loop is not running (e.g. restored after cold start or background service stop), launch it
@@ -1550,21 +1576,41 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun startRecording() {
         if (_isRecording.value) return
+        if (!canRecordWithObdState(_connectionState.value)) {
+            Toast.makeText(
+                getApplication(),
+                "Connect OBD-II adapter to start recording",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         _pendingSaveTrip.value = null
         _pendingSaveSegments.value = emptyList()
         _activeRunSegments.value = emptyList()
         locationTracker.clearTrail()
         endRecordingRequested = false
+        autoPausedByObdDisconnect = false
         _isRecordingPaused.value = false
         _isRecording.value = true
+        locationTracker.setTrailRecordingEnabled(true)
         ensureForegroundServiceForRecording()
         launchRecordingCoroutine(resumeSessionId = null)
     }
 
     private fun resumeRestoredRecording(sessionId: Long) {
+        if (!canRecordWithObdState(_connectionState.value)) {
+            Toast.makeText(
+                getApplication(),
+                "Connect OBD-II adapter to resume recording",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
         endRecordingRequested = false
+        autoPausedByObdDisconnect = false
         _isRecordingPaused.value = false
         _isRecording.value = true
+        locationTracker.setTrailRecordingEnabled(true)
         ensureForegroundServiceForRecording()
         launchRecordingCoroutine(resumeSessionId = sessionId)
     }
@@ -1718,7 +1764,10 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                     val nowMs = System.currentTimeMillis()
                     val dtMs = (nowMs - lastStepMs).coerceAtLeast(0L)
                     lastStepMs = nowMs
-                    val pausedNow = _isRecordingPaused.value
+                    val pausedNow = shouldPauseRecordingLoop(
+                        userPaused = _isRecordingPaused.value,
+                        connectionState = _connectionState.value
+                    )
                     val curTotalFuel = _fuelMetrics.value?.totalFuelUsedLiters ?: segmentFuelBaseline
 
                     if (pausedNow) {
@@ -1900,8 +1949,10 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
         val sid = activeSessionId
         val jobActive = loggingJob?.isActive == true
         endRecordingRequested = true
+        autoPausedByObdDisconnect = false
         _isRecording.value = false
         _isRecordingPaused.value = false
+        locationTracker.setTrailRecordingEnabled(false)
         if (!_backgroundServiceActive.value) {
             LoggingForegroundService.stop(getApplication())
         }
@@ -3229,6 +3280,14 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     companion object {
+        internal fun canRecordWithObdState(connectionState: ConnectionState): Boolean =
+            connectionState is ConnectionState.Connected
+
+        internal fun shouldPauseRecordingLoop(
+            userPaused: Boolean,
+            connectionState: ConnectionState
+        ): Boolean = userPaused || !canRecordWithObdState(connectionState)
+
         private val BACKGROUND_KEEPALIVE_KEYS = setOf(
             "rpm", "obd_speed", "rel_throttle", "engine_load", "coolant", "voltage", "kpl_road_avg"
         )
