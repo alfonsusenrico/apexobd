@@ -729,4 +729,80 @@ class EngineAndPerformanceTest {
         assertEquals(30_000L, ObdPollingEngine.computeReconnectBackoffMs(attempt = 5, backgroundIdle = true))
         assertEquals(30_000L, ObdPollingEngine.computeReconnectBackoffMs(attempt = 99, backgroundIdle = true))
     }
+
+    @Test
+    fun `ObdPollingEngine stops phantom fuel burn, clears stale OBD values, and reconnects when ECU goes silent`() {
+        kotlinx.coroutines.runBlocking {
+            val ecuAlive = java.util.concurrent.atomic.AtomicBoolean(true)
+            val connectCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val silentTransport = object : ObdTransport {
+                private val _connected = MutableStateFlow(false)
+                override val isConnected: StateFlow<Boolean> = _connected.asStateFlow()
+                override val endpointLabel: String = "silent-ecu-test"
+                override suspend fun connect() {
+                    connectCount.incrementAndGet()
+                    _connected.value = true
+                }
+                override suspend fun disconnect() { _connected.value = false }
+                override suspend fun sendCommand(command: String, timeoutMs: Long): String {
+                    val cmd = command.trim()
+                    if (cmd == "ATZ") return "ELM327 v1.5\r"
+                    if (cmd == "ATDP") return "ISO 15765-4 (CAN 11/500)\r"
+                    if (cmd == "ATDPN") return "A6\r"
+                    if (cmd.startsWith("AT")) return "OK\r"
+                    if (!ecuAlive.get()) return "NO DATA\r"
+                    return when {
+                        cmd.startsWith("0100") -> "410018190000\r" // 04, 05, 0C, 0D, 10
+                        cmd.startsWith("010C") -> "410C0C30\r" // 780 RPM
+                        cmd.startsWith("010D") -> "410D00\r"   // 0 km/h
+                        cmd.startsWith("0110") -> "411000A0\r" // 1.60 g/s MAF
+                        cmd.startsWith("0104") -> "410428\r"
+                        cmd.startsWith("0105") -> "41057D\r"
+                        else -> "NO DATA\r"
+                    }
+                }
+            }
+            val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+            val engine = ObdPollingEngine(silentTransport, scope, ecuStaleTimeoutMs = 180L)
+            engine.setPollingProfile(PollingProfile.MAX_PERFORMANCE)
+            engine.setActiveSensors(setOf("rpm", "maf", "fuel_flow_lph", "fuel_used_l"))
+            engine.start()
+
+            var waited = 0
+            while ((engine.liveValues.value["rpm"] ?: 0.0) < 500.0 && waited < 60) {
+                kotlinx.coroutines.delay(50L)
+                waited++
+            }
+            assertTrue("Expected live RPM while ECU alive", (engine.liveValues.value["rpm"] ?: 0.0) > 700.0)
+            kotlinx.coroutines.delay(120L)
+            val fuelBeforeSilence = engine.fuelMetrics.value?.totalFuelUsedLiters ?: 0.0
+
+            // Simulate ignition OFF while ELM327 Wi-Fi dongle remains powered (NO DATA on all PIDs)
+            ecuAlive.set(false)
+            kotlinx.coroutines.delay(350L)
+
+            val fuelDuringSilence = engine.fuelMetrics.value?.totalFuelUsedLiters ?: 0.0
+            val staleLive = engine.liveValues.value
+            assertEquals("Fuel must NOT integrate while ECU is silent", fuelBeforeSilence, fuelDuringSilence, 0.0005)
+            assertFalse("Stale rpm must be cleared when ECU goes silent", "rpm" in staleLive)
+            assertFalse("Stale maf must be cleared when ECU goes silent", "maf" in staleLive)
+            assertFalse("Stale fuel_flow_lph must be cleared when ECU goes silent", "fuel_flow_lph" in staleLive)
+            assertTrue("Engine should transition to Reconnecting when ECU goes silent", engine.connectionState.value is ConnectionState.Reconnecting)
+
+            // Simulate ignition back ON -> engine must reconnect and resume live RPM
+            ecuAlive.set(true)
+            engine.triggerImmediateReconnect()
+            var recoverWaited = 0
+            while ((engine.liveValues.value["rpm"] ?: 0.0) < 500.0 && recoverWaited < 80) {
+                kotlinx.coroutines.delay(50L)
+                recoverWaited++
+            }
+            assertTrue("Expected engine to reconnect and resume live RPM", (engine.liveValues.value["rpm"] ?: 0.0) > 700.0)
+            assertTrue("Expected at least 2 connect attempts, got ${connectCount.get()}", connectCount.get() >= 2)
+
+            kotlinx.coroutines.withTimeout(1000L) { engine.stop() }
+            assertFalse("stop() must clear live OBD values", "rpm" in engine.liveValues.value)
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
 }

@@ -21,6 +21,7 @@ import com.apexobd.core.protocol.ToyotaMeterCapabilities
 import com.apexobd.core.protocol.ToyotaMeterDiscoveryResult
 import com.apexobd.core.protocol.ToyotaMeterProtocol
 import com.apexobd.core.transport.ObdTransport
+import com.apexobd.core.transport.TransportError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -221,7 +222,8 @@ class Timer0100Tracker {
  */
 class ObdPollingEngine(
     private val transport: ObdTransport,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    private val ecuStaleTimeoutMs: Long = DEFAULT_ECU_STALE_TIMEOUT_MS
 ) {
     val client = Elm327Client(transport)
     val fuelTracker = FuelEconomyTracker()
@@ -373,6 +375,15 @@ class ObdPollingEngine(
                         ToyotaMeterDiscoveryResult(ToyotaMeterCapabilities())
                     }
                     val allCapabilities = discovered + meterDiscovery.capabilities.capabilityTokens()
+                    if (allCapabilities.isEmpty()) {
+                        val probeRpm = client.execute(if (handshake.isCanProtocol) "010C1" else "010C", timeoutMs = 1200L)
+                        val rpmDecoded = (probeRpm as? ObdCommandResult.Success)?.let {
+                            ObdPidRegistry.decodeAllMode01Responses("0C", it.lines)
+                        }.orEmpty()
+                        if (rpmDecoded.isEmpty()) {
+                            throw TransportError.Disconnected("ECU not responding (ignition off)")
+                        }
+                    }
                     val discoveredVin = runCatching { DtcDecoder.readVin(client) }.getOrNull()
                     // Enable tight CAN live-polling timeout strictly AFTER discovery & VIN read complete
                     client.applyLivePollingTiming(handshake, aggressiveTiming = pollingProfile != PollingProfile.ECO_BATTERY)
@@ -414,10 +425,13 @@ class ObdPollingEngine(
                     attempt = 0
 
                     runPollingLoop(handshake, discovered, meterDiscovery)
+                    if (!isActive) break
+                    throw TransportError.Disconnected("Adapter disconnected")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (t: Throwable) {
                     if (!isActive) break
+                    clearStaleObdState()
                     attempt++
                     _connectionState.value = ConnectionState.Reconnecting(attempt, t.message ?: "Connection lost")
                     runCatching { transport.disconnect() }
@@ -436,9 +450,20 @@ class ObdPollingEngine(
         if (job != null) {
             kotlinx.coroutines.withTimeoutOrNull(500L) { job.join() }
         }
+        clearStaleObdState()
         _connectionState.value = ConnectionState.Disconnected
+    }
+
+    private fun clearStaleObdState() {
+        latestMeterFuelLiters = null
+        meterFuelFilter.reset()
+        fuelTracker.clearLastUpdateTimestamp()
         _pollingHz.value = 0
         _avgLatencyMs.value = 0
+        val preserved = LinkedHashMap<String, Double>(2)
+        externalGpsSpeedKmh?.let { preserved["gps_speed"] = it }
+        externalImuAccelG?.let { preserved["accel_g"] = it }
+        _liveValues.value = preserved
     }
 
     private fun computeAvailableSensorKeys(discovered: Set<String>): Set<String> {
@@ -507,6 +532,8 @@ class ObdPollingEngine(
         var latencyAccumMs = 0L
         var rttCount = 0
         var windowStart = System.currentTimeMillis()
+        var lastFreshEcuResponseMs = windowStart
+        var consecutiveSilentCycles = 0
         var multiPidFailStreak = 0
         var multiPidEverSucceeded = false
         var multiPidRetryAtMs = 0L
@@ -549,6 +576,7 @@ class ObdPollingEngine(
         val liveTimeoutMs = if (handshake.isCanProtocol) 650L else 1400L
 
         while (currentCoroutineContext().isActive && transport.isConnected.value) {
+            var cycleFreshCount = 0
             val profile = pollingProfile
             val requested = activeSensorKeys.ifEmpty {
                 setOf("rpm", "obd_speed", "voltage", "iat", "coolant", "rel_throttle", "maf", "timing_advance")
@@ -594,7 +622,10 @@ class ObdPollingEngine(
                     if (!currentCoroutineContext().isActive || !transport.isConnected.value) break
                     if (chunk.size == 1) {
                         val (ok, rtt) = pollSingleAndEmit(chunk.first(), handshake.isCanProtocol, values, liveTimeoutMs)
-                        if (ok) samplesInSec++
+                        if (ok) {
+                            samplesInSec++
+                            cycleFreshCount++
+                        }
                         latencyAccumMs += rtt
                         rttCount++
                     } else {
@@ -622,7 +653,10 @@ class ObdPollingEngine(
                             }
                             for (pid in chunk) {
                                 val (ok, rtt) = pollSingleAndEmit(pid, handshake.isCanProtocol, values, liveTimeoutMs)
-                                if (ok) samplesInSec++
+                                if (ok) {
+                                    samplesInSec++
+                                    cycleFreshCount++
+                                }
                                 latencyAccumMs += rtt
                                 rttCount++
                             }
@@ -634,12 +668,16 @@ class ObdPollingEngine(
                                 values[item.key] = item.value
                                 decodedHexes += item.pidHex
                                 samplesInSec++
+                                cycleFreshCount++
                             }
                             emitDerivedAndSnapshot(values)
                             for (pid in chunk) {
                                 if (pid.pidHex !in decodedHexes) {
                                     val (ok, rtt) = pollSingleAndEmit(pid, handshake.isCanProtocol, values, liveTimeoutMs)
-                                    if (ok) samplesInSec++
+                                    if (ok) {
+                                        samplesInSec++
+                                        cycleFreshCount++
+                                    }
                                     latencyAccumMs += rtt
                                     rttCount++
                                 }
@@ -653,14 +691,20 @@ class ObdPollingEngine(
 
                 if (others.isEmpty() && rpmPid != null) {
                     val (ok, rtt) = pollSingleAndEmit(rpmPid, handshake.isCanProtocol, values, liveTimeoutMs)
-                    if (ok) samplesInSec++
+                    if (ok) {
+                        samplesInSec++
+                        cycleFreshCount++
+                    }
                     latencyAccumMs += rtt
                     rttCount++
                 } else {
                     val midRpmIndex = if (others.size >= 4) others.size / 2 else -1
                     if (rpmPid != null) {
                         val (okRpm, rttRpm) = pollSingleAndEmit(rpmPid, handshake.isCanProtocol, values, liveTimeoutMs)
-                        if (okRpm) samplesInSec++
+                        if (okRpm) {
+                            samplesInSec++
+                            cycleFreshCount++
+                        }
                         latencyAccumMs += rttRpm
                         rttCount++
                     }
@@ -668,12 +712,18 @@ class ObdPollingEngine(
                         if (!currentCoroutineContext().isActive || !transport.isConnected.value) break
                         if (rpmPid != null && midRpmIndex >= 1 && idx == midRpmIndex) {
                             val (okRpm, rttRpm) = pollSingleAndEmit(rpmPid, handshake.isCanProtocol, values, liveTimeoutMs)
-                            if (okRpm) samplesInSec++
+                            if (okRpm) {
+                                samplesInSec++
+                                cycleFreshCount++
+                            }
                             latencyAccumMs += rttRpm
                             rttCount++
                         }
                         val (ok, rtt) = pollSingleAndEmit(pid, handshake.isCanProtocol, values, liveTimeoutMs)
-                        if (ok) samplesInSec++
+                        if (ok) {
+                            samplesInSec++
+                            cycleFreshCount++
+                        }
                         latencyAccumMs += rtt
                         rttCount++
                     }
@@ -683,7 +733,10 @@ class ObdPollingEngine(
             if (dueSlowPid != null && currentCoroutineContext().isActive && transport.isConnected.value) {
                 lastSlowPollMs[dueSlowPid.key] = System.currentTimeMillis()
                 val (ok, rtt) = pollSingleAndEmit(dueSlowPid, handshake.isCanProtocol, values, liveTimeoutMs)
-                if (ok) samplesInSec++
+                if (ok) {
+                    samplesInSec++
+                    cycleFreshCount++
+                }
                 latencyAccumMs += rtt
                 rttCount++
             }
@@ -713,6 +766,7 @@ class ObdPollingEngine(
                     if (decoded != null) {
                         values[dueCustom.key] = decoded
                         samplesInSec++
+                        cycleFreshCount++
                     }
                 }
             }
@@ -748,6 +802,7 @@ class ObdPollingEngine(
                     if (needClsSpd || needClsRpm) lastMeterFastMs = meterNowMs
                     if (needClsCool) lastMeterCoolantMs = meterNowMs
                     samplesInSec += polledCount
+                    cycleFreshCount += polledCount
                     latencyAccumMs += (System.currentTimeMillis() - t0)
                     rttCount++
                 }
@@ -766,6 +821,7 @@ class ObdPollingEngine(
                             values["dist_since_clear"] = distKm
                             _ecuDistanceSinceClearKm.value = distKm
                             samplesInSec++
+                            cycleFreshCount++
                         }
                     }
                 }
@@ -777,7 +833,17 @@ class ObdPollingEngine(
                 }
             }
 
-            emitDerivedAndSnapshot(values)
+            if (cycleFreshCount > 0) {
+                lastFreshEcuResponseMs = System.currentTimeMillis()
+                consecutiveSilentCycles = 0
+                emitDerivedAndSnapshot(values)
+            } else {
+                consecutiveSilentCycles++
+                val silentMs = System.currentTimeMillis() - lastFreshEcuResponseMs
+                if (consecutiveSilentCycles >= 2 && silentMs >= ecuStaleTimeoutMs) {
+                    throw TransportError.Disconnected("ECU silent for ${silentMs}ms")
+                }
+            }
 
             val now = System.currentTimeMillis()
             if (now - windowStart >= 1000L) {
@@ -996,6 +1062,8 @@ class ObdPollingEngine(
     }
 
     companion object {
+        const val DEFAULT_ECU_STALE_TIMEOUT_MS = 4_000L
+
         internal fun computeReconnectBackoffMs(attempt: Int, backgroundIdle: Boolean): Long {
             return if (!backgroundIdle) {
                 when {

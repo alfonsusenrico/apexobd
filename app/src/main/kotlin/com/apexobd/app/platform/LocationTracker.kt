@@ -50,6 +50,8 @@ class LocationTracker(context: Context) {
 
     private val trailBuffer = ArrayDeque<Pair<Double, Double>>(250)
     private var trailWasSimulated = false
+    @Volatile
+    private var trailRecordingEnabled = false
     private var simTick = 0.0
     private var updatesRunning = false
     private var usingPureGnss = false
@@ -159,7 +161,9 @@ class LocationTracker(context: Context) {
             }
         }
 
-        appendTrailPoint(loc.latitude, loc.longitude, simulated = false)
+        if (trailRecordingEnabled) {
+            appendTrailPoint(loc.latitude, loc.longitude, simulated = false)
+        }
         _gps.value = GpsSnapshot(
             latitude = loc.latitude,
             longitude = loc.longitude,
@@ -292,12 +296,18 @@ class LocationTracker(context: Context) {
         }
     }
 
+    fun setTrailRecordingEnabled(enabled: Boolean) {
+        trailRecordingEnabled = enabled
+    }
+
     fun updateSimulatedStep(obdSpeedKmh: Double) {
         if (_gps.value.hasRealFix) return
         simTick += 0.12
         val lat = -6.2088 + (simTick * 0.00018)
         val lon = 106.8456 + sin(simTick * 0.4) * 0.00025
-        appendTrailPoint(lat, lon, simulated = true)
+        if (trailRecordingEnabled) {
+            appendTrailPoint(lat, lon, simulated = true)
+        }
         _gps.value = GpsSnapshot(
             latitude = lat,
             longitude = lon,
