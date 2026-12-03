@@ -23,7 +23,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class GpsSnapshot(
     val latitude: Double = -6.2088,
@@ -56,6 +59,12 @@ class LocationTracker(context: Context) {
     private var updatesRunning = false
     private var usingPureGnss = false
     private var preferPureGnss = false
+    private var coldStartAssistActive = false
+    private var lastRealGnssFixMs = 0L
+    private var lastAcceptedLat: Double? = null
+    private var lastAcceptedLon: Double? = null
+    private var lastAcceptedElapsedMs = 0L
+    private var consecutiveRejectedJumps = 0
     private var lastHighFrequency = true
     private var currentIntervalMs = 500L
     private var lastGradeLoc: Location? = null
@@ -66,7 +75,7 @@ class LocationTracker(context: Context) {
 
     private val gnssListener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
-            processLocation(location)
+            processLocation(location, fromHardwareGnss = true)
         }
 
         override fun onProviderEnabled(provider: String) {
@@ -79,6 +88,14 @@ class LocationTracker(context: Context) {
 
         @Deprecated("Deprecated in Android Q")
         override fun onStatusChanged(provider: String?, status: Int, extras: Bundle?) = Unit
+    }
+
+    private val coldStartAssistCallback = object : LocationCallback() {
+        override fun onLocationResult(result: LocationResult) {
+            val loc: Location = result.lastLocation ?: return
+            if (loc.hasAccuracy() && loc.accuracy > COLD_ASSIST_MAX_ACCURACY_M) return
+            processLocation(loc, fromHardwareGnss = false)
+        }
     }
 
     private val providerReceiver = object : BroadcastReceiver() {
@@ -128,13 +145,47 @@ class LocationTracker(context: Context) {
 
         override fun onLocationResult(result: LocationResult) {
             val loc: Location = result.lastLocation ?: return
-            processLocation(loc)
+            processLocation(loc, fromHardwareGnss = false)
         }
     }
 
-    private fun processLocation(loc: Location) {
+    private fun processLocation(loc: Location, fromHardwareGnss: Boolean = false) {
         _isGpsEnabled.value = true
+        val nowElapsedMs = android.os.SystemClock.elapsedRealtime()
         val speedKmh = if (loc.hasSpeed()) loc.speed * 3.6 else 0.0
+
+        val prevLat = lastAcceptedLat
+        val prevLon = lastAcceptedLon
+        if (prevLat != null && prevLon != null && lastAcceptedElapsedMs > 0L) {
+            val accuracyM = if (loc.hasAccuracy()) loc.accuracy else 15f
+            if (isImplausibleJump(
+                    prevLat = prevLat,
+                    prevLon = prevLon,
+                    prevTimeMs = lastAcceptedElapsedMs,
+                    newLat = loc.latitude,
+                    newLon = loc.longitude,
+                    newTimeMs = nowElapsedMs,
+                    reportedSpeedKmh = speedKmh,
+                    accuracyMeters = accuracyM
+                )
+            ) {
+                consecutiveRejectedJumps++
+                if (consecutiveRejectedJumps < 2) {
+                    return
+                }
+            }
+        }
+        consecutiveRejectedJumps = 0
+        lastAcceptedLat = loc.latitude
+        lastAcceptedLon = loc.longitude
+        lastAcceptedElapsedMs = nowElapsedMs
+
+        if (fromHardwareGnss) {
+            lastRealGnssFixMs = nowElapsedMs
+            if (coldStartAssistActive) {
+                stopColdStartAssist()
+            }
+        }
         if (loc.hasBearing() && (speedKmh >= 2.2 || !loc.hasSpeed())) {
             lastValidBearingDeg = loc.bearing
             prevBearingLoc = loc
@@ -193,21 +244,53 @@ class LocationTracker(context: Context) {
     }
 
     @SuppressLint("MissingPermission")
+    private fun startColdStartAssist() {
+        if (coldStartAssistActive) return
+        val req = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1000L)
+            .setMinUpdateIntervalMillis(500L)
+            .setMaxUpdates(45)
+            .build()
+        runCatching {
+            client.requestLocationUpdates(req, coldStartAssistCallback, Looper.getMainLooper())
+            coldStartAssistActive = true
+        }
+        runCatching {
+            client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { loc ->
+                    if (loc != null && (!loc.hasAccuracy() || loc.accuracy <= COLD_ASSIST_MAX_ACCURACY_M)) {
+                        processLocation(loc, fromHardwareGnss = false)
+                    }
+                }
+        }
+    }
+
+    private fun stopColdStartAssist() {
+        if (!coldStartAssistActive) return
+        runCatching { client.removeLocationUpdates(coldStartAssistCallback) }
+        coldStartAssistActive = false
+    }
+
+    @SuppressLint("MissingPermission")
     fun requestImmediateFix() {
         if (preferPureGnss && runCatching { locationManager.isProviderEnabled(LocationManager.GPS_PROVIDER) }.getOrDefault(false)) {
+            var gotFreshGnss = false
             runCatching {
                 locationManager.getLastKnownLocation(LocationManager.GPS_PROVIDER)?.let { loc ->
                     if (System.currentTimeMillis() - loc.time <= 60_000L) {
-                        processLocation(loc)
+                        processLocation(loc, fromHardwareGnss = true)
+                        gotFreshGnss = true
                     }
                 }
+            }
+            if (!gotFreshGnss && updatesRunning) {
+                startColdStartAssist()
             }
             return
         }
         runCatching {
             client.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
                 .addOnSuccessListener { loc ->
-                    if (loc != null) processLocation(loc)
+                    if (loc != null) processLocation(loc, fromHardwareGnss = false)
                 }
         }
     }
@@ -255,8 +338,13 @@ class LocationTracker(context: Context) {
             if (startedGnss) {
                 updatesRunning = true
                 usingPureGnss = true
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                val gnssCold = !_gps.value.hasRealFix || lastRealGnssFixMs == 0L || (nowElapsed - lastRealGnssFixMs) > 60_000L
                 if (_isGpsEnabled.value) {
                     requestImmediateFix()
+                    if (gnssCold && !_gps.value.hasRealFix) {
+                        startColdStartAssist()
+                    }
                 }
                 return
             }
@@ -278,6 +366,7 @@ class LocationTracker(context: Context) {
     }
 
     fun stopUpdates() {
+        stopColdStartAssist()
         if (!updatesRunning) return
         if (usingPureGnss) {
             runCatching { locationManager.removeUpdates(gnssListener) }
@@ -355,6 +444,8 @@ class LocationTracker(context: Context) {
     }
 
     companion object {
+        private const val COLD_ASSIST_MAX_ACCURACY_M = 65f
+
         /** Reset stale trails across sim/real source swaps or >~550 m GPS teleports so maps never draw straight cross-town beams. */
         internal fun shouldResetTrail(
             lastLat: Double?,
@@ -367,6 +458,41 @@ class LocationTracker(context: Context) {
             if (lastLat == null || lastLon == null) return false
             if (wasSimulated != nowSimulated) return true
             return abs(lastLat - newLat) > 0.005 || abs(lastLon - newLon) > 0.005
+        }
+
+        /**
+         * Rejects physically implausible single-tick urban multipath GPS jumps (such as a 225 m bounce
+         * in 0.25 s while crawling at 5.6 km/h) while never blocking legitimate relocation after >10 s.
+         */
+        internal fun isImplausibleJump(
+            prevLat: Double,
+            prevLon: Double,
+            prevTimeMs: Long,
+            newLat: Double,
+            newLon: Double,
+            newTimeMs: Long,
+            reportedSpeedKmh: Double,
+            accuracyMeters: Float
+        ): Boolean {
+            val dtSec = ((newTimeMs - prevTimeMs) / 1000.0).coerceAtLeast(0.1)
+            if (dtSec > 10.0) return false
+            val distM = haversineMeters(prevLat, prevLon, newLat, newLon)
+            val maxPlausibleM = if (reportedSpeedKmh < 15.0 && dtSec <= 2.5) {
+                maxOf(30.0 * dtSec, 75.0)
+            } else {
+                maxOf(65.0 * dtSec, 90.0)
+            }
+            val accuracyPad = if (accuracyMeters > 30f) 0.0 else 10.0
+            return distM > (maxPlausibleM + accuracyPad)
+        }
+
+        private fun haversineMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+            val r = 6_371_000.0
+            val dLat = Math.toRadians(lat2 - lat1)
+            val dLon = Math.toRadians(lon2 - lon1)
+            val a = sin(dLat / 2) * sin(dLat / 2) +
+                cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2) * sin(dLon / 2)
+            return 2.0 * r * atan2(sqrt(a), sqrt(1.0 - a))
         }
     }
 }

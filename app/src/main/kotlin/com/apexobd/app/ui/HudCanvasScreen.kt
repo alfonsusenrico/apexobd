@@ -68,6 +68,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -75,6 +76,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -388,6 +390,7 @@ fun HudCanvasScreen(
     var isDraggingAny by remember { mutableStateOf(false) }
     var selectedWidgetId by remember { mutableStateOf<Long?>(null) }
     var editingWidgetId by remember { mutableStateOf<Long?>(null) }
+    var pendingDeleteWidget by remember { mutableStateOf<HudWidgetEntity?>(null) }
     var showContextMenu by remember { mutableStateOf(false) }
     var showAppearanceDialog by remember { mutableStateOf(false) }
     var showComponentPicker by remember { mutableStateOf(false) }
@@ -408,6 +411,7 @@ fun HudCanvasScreen(
 
     BackHandler {
         when {
+            pendingDeleteWidget != null -> pendingDeleteWidget = null
             showAppearanceDialog -> showAppearanceDialog = false
             showComponentPicker -> showComponentPicker = false
             editingWidgetId != null -> editingWidgetId = null
@@ -614,15 +618,13 @@ fun HudCanvasScreen(
                     }
                 }
                 if (selectedWidget != null && currentPage != null) {
+                    EditActionPill("×", TorqueEvoColors.CriticalRed) {
+                        pendingDeleteWidget = selectedWidget
+                    }
                     if (canStyle) {
                         EditActionPill("◐ Style", TorqueEvoColors.SkyBlue) { viewModel.cycleWidgetDisplayType(selectedWidget) }
                     }
                     EditActionPill("⚙ Edit", TorqueEvoColors.SkyBlue) { editingWidgetId = selectedWidget.id }
-                    EditActionPill("×", TorqueEvoColors.CriticalRed) {
-                        val remaining = currentPage.widgets.filter { it.id != selectedWidget.id }
-                        viewModel.deleteWidget(selectedWidget.id)
-                        selectedWidgetId = remaining.firstOrNull()?.id
-                    }
                 }
                 EditActionPill("Done ✓", Color(0xFF020810), bg = TorqueEvoColors.ElectricBlue) {
                     editMode = false
@@ -679,11 +681,44 @@ fun HudCanvasScreen(
                     showContextMenu = true
                 },
                 onRemove = {
-                    viewModel.deleteWidget(editingWidget.id)
-                    if (selectedWidgetId == editingWidget.id) selectedWidgetId = null
+                    pendingDeleteWidget = editingWidget
                     editingWidgetId = null
                 },
                 onDismiss = { editingWidgetId = null }
+            )
+        }
+
+        val deleteTarget = pendingDeleteWidget
+        if (deleteTarget != null) {
+            val deleteLabel = viewModel.catalogItemFor(deleteTarget.sensorKey).label
+            AlertDialog(
+                onDismissRequest = { pendingDeleteWidget = null },
+                containerColor = Color(0xFF0E1116),
+                titleContentColor = TorqueEvoColors.TextPrimary,
+                textContentColor = TorqueEvoColors.TextSecondary,
+                title = { Text("Remove $deleteLabel?", fontWeight = FontWeight.Bold, fontSize = 15.sp) },
+                text = { Text("This removes the gauge from this HUD page. You can re-add it anytime from the Component Studio.", fontSize = 12.5.sp) },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val pageWidgets = pages.getOrNull(pagerState.currentPage)?.widgets.orEmpty()
+                            val remaining = pageWidgets.filter { it.id != deleteTarget.id }
+                            viewModel.deleteWidget(deleteTarget.id)
+                            if (selectedWidgetId == deleteTarget.id) {
+                                selectedWidgetId = remaining.firstOrNull()?.id
+                            }
+                            pendingDeleteWidget = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = TorqueEvoColors.CriticalRed)
+                    ) {
+                        Text("Remove", color = Color.White, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteWidget = null }) {
+                        Text("Cancel", color = TorqueEvoColors.TextSecondary)
+                    }
+                }
             )
         }
 

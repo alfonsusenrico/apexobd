@@ -20,9 +20,36 @@ import java.io.File
 object TripExporter {
 
     fun encodePayload(values: Map<String, Double>): String {
-        return values.entries.joinToString(prefix = "{", postfix = "}") { (k, v) ->
-            "\"${escapeJson(k)}\":$v"
+        val sb = StringBuilder(values.size * 18 + 2)
+        sb.append('{')
+        var first = true
+        for ((k, v) in values) {
+            if (!v.isFinite()) continue
+            if (!first) sb.append(',')
+            first = false
+            sb.append('"').append(escapeJson(k)).append("\":")
+            sb.append(formatCompactNumber(v))
         }
+        sb.append('}')
+        return sb.toString()
+    }
+
+    internal fun formatCompactNumber(value: Double): String {
+        if (!value.isFinite()) return "0"
+        val absVal = kotlin.math.abs(value)
+        val scale = if (absVal < 10.0) 1000.0 else 100.0
+        val rounded = kotlin.math.round(value * scale) / scale
+        val normalized = if (rounded == 0.0) 0.0 else rounded
+        val asLong = normalized.toLong()
+        if (normalized == asLong.toDouble()) {
+            return asLong.toString()
+        }
+        val formatted = if (scale == 1000.0) {
+            "%.3f".format(java.util.Locale.US, normalized)
+        } else {
+            "%.2f".format(java.util.Locale.US, normalized)
+        }
+        return formatted.trimEnd('0').trimEnd('.')
     }
 
     fun decodePayload(json: String): Map<String, Double> {

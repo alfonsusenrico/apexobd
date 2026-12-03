@@ -1696,8 +1696,9 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
             var wasPaused = false
             var lastStepMs = nowInitMs
             var lastGpsMoveMs = nowInitMs
+            var lastPersistedSampleMs = 0L
             var prevGps: GpsSnapshot? = null
-            val batch = ArrayList<TelemetrySampleEntity>(10)
+            val batch = ArrayList<TelemetrySampleEntity>(5)
 
             suspend fun checkpointCurrentSegmentAndSession(
                 checkpointMs: Long,
@@ -1827,6 +1828,7 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                         )
                         _activeRunSegments.value = tripDao.getSegmentsForSession(sessionId)
                         lastGpsMoveMs = nowMs
+                        lastPersistedSampleMs = 0L
                         prevGps = null
                         wasPaused = false
                     }
@@ -1877,24 +1879,27 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
                     _tripRunMetrics.value = currentTrip
                     _liveValues.update { TripRunCalculator.applyToLiveValues(it, currentTrip) }
 
-                    batch += TelemetrySampleEntity(
-                        sessionId = sessionId,
-                        timestampMs = nowMs,
-                        latitude = if (gps.hasRealFix) gps.latitude else null,
-                        longitude = if (gps.hasRealFix) gps.longitude else null,
-                        gpsSpeedKmh = speed,
-                        payloadJson = TripExporter.encodePayload(vals),
-                        segmentIndex = currentSegmentIndex
-                    )
-                    totalCount++
-                    segSampleCount++
-
-                    if (batch.size >= 10) {
-                        checkpointCurrentSegmentAndSession(
-                            checkpointMs = nowMs,
-                            closeSegment = false,
-                            endSession = false
+                    if (shouldPersistTelemetrySample(nowMs, lastPersistedSampleMs)) {
+                        lastPersistedSampleMs = nowMs
+                        batch += TelemetrySampleEntity(
+                            sessionId = sessionId,
+                            timestampMs = nowMs,
+                            latitude = if (gps.hasRealFix) gps.latitude else null,
+                            longitude = if (gps.hasRealFix) gps.longitude else null,
+                            gpsSpeedKmh = speed,
+                            payloadJson = TripExporter.encodePayload(vals),
+                            segmentIndex = currentSegmentIndex
                         )
+                        totalCount++
+                        segSampleCount++
+
+                        if (batch.size >= 5) {
+                            checkpointCurrentSegmentAndSession(
+                                checkpointMs = nowMs,
+                                closeSegment = false,
+                                endSession = false
+                            )
+                        }
                     }
                     delay(250L)
                 }
@@ -3280,6 +3285,11 @@ class HudViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     companion object {
+        internal const val SAMPLE_PERSIST_INTERVAL_MS = 1000L
+
+        internal fun shouldPersistTelemetrySample(nowMs: Long, lastPersistedMs: Long): Boolean =
+            lastPersistedMs <= 0L || (nowMs - lastPersistedMs) >= SAMPLE_PERSIST_INTERVAL_MS
+
         internal fun canRecordWithObdState(connectionState: ConnectionState): Boolean =
             connectionState is ConnectionState.Connected
 
