@@ -244,4 +244,77 @@ class TripExporterTest {
         val allStreetsJson = com.apexobd.app.platform.OfflineMapManager.buildRoadsMaskStyleJson(null, mainRoadsOnly = false)
         assertTrue(allStreetsJson.contains("\"roads-minor\""))
     }
+
+    @Test
+    fun `TripExporter encodePayload compacts numeric formatting cleanly and round-trips accurately`() {
+        val raw = linkedMapOf(
+            "rpm" to 1451.5000000000002,
+            "coolant" to 88.0,
+            "fuel_used_l" to 0.8051234567,
+            "kpl_trip_avg" to 12.189444444,
+            "voltage" to 14.09999999999,
+            "bad_nan" to Double.NaN,
+            "bad_inf" to Double.POSITIVE_INFINITY
+        )
+        val encoded = TripExporter.encodePayload(raw)
+        assertTrue(encoded.contains("\"coolant\":88"))
+        assertTrue(encoded.contains("\"fuel_used_l\":0.805"))
+        assertTrue(encoded.contains("\"kpl_trip_avg\":12.19"))
+        assertTrue(encoded.contains("\"voltage\":14.1"))
+        org.junit.Assert.assertFalse(encoded.contains("bad_nan"))
+        org.junit.Assert.assertFalse(encoded.contains("bad_inf"))
+
+        val decoded = TripExporter.decodePayload(encoded)
+        org.junit.Assert.assertEquals(1451.5, decoded["rpm"]!!, 0.01)
+        org.junit.Assert.assertEquals(88.0, decoded["coolant"]!!, 0.001)
+        org.junit.Assert.assertEquals(0.805, decoded["fuel_used_l"]!!, 0.001)
+        org.junit.Assert.assertEquals(12.19, decoded["kpl_trip_avg"]!!, 0.01)
+    }
+
+    @Test
+    fun `LocationTracker rejects 225m urban multipath jump while allowing normal highway speed and tunnel exit`() {
+        // Exact Session #38 multipath bounce: ~225 m in 250 ms while moving at 5.6 km/h -> rejected
+        assertTrue(
+            com.apexobd.app.platform.LocationTracker.isImplausibleJump(
+                prevLat = -7.30000,
+                prevLon = 112.70000,
+                prevTimeMs = 10_000L,
+                newLat = -7.30202,
+                newLon = 112.70000,
+                newTimeMs = 10_250L,
+                reportedSpeedKmh = 5.6,
+                accuracyMeters = 12f
+            )
+        )
+        // Normal highway driving: ~33 m in 1.0 s at 120 km/h -> accepted
+        org.junit.Assert.assertFalse(
+            com.apexobd.app.platform.LocationTracker.isImplausibleJump(
+                prevLat = -7.30000,
+                prevLon = 112.70000,
+                prevTimeMs = 10_000L,
+                newLat = -7.30030,
+                newLon = 112.70000,
+                newTimeMs = 11_000L,
+                reportedSpeedKmh = 120.0,
+                accuracyMeters = 8f
+            )
+        )
+        // Tunnel exit / 15-second gap: 500 m relocation -> accepted
+        org.junit.Assert.assertFalse(
+            com.apexobd.app.platform.LocationTracker.isImplausibleJump(
+                prevLat = -7.30000,
+                prevLon = 112.70000,
+                prevTimeMs = 10_000L,
+                newLat = -7.30450,
+                newLon = 112.70000,
+                newTimeMs = 25_000L,
+                reportedSpeedKmh = 70.0,
+                accuracyMeters = 15f
+            )
+        )
+        // 1 Hz sample persistence cadence check
+        assertTrue(com.apexobd.app.ui.HudViewModel.shouldPersistTelemetrySample(nowMs = 1000L, lastPersistedMs = 0L))
+        org.junit.Assert.assertFalse(com.apexobd.app.ui.HudViewModel.shouldPersistTelemetrySample(nowMs = 1750L, lastPersistedMs = 1000L))
+        assertTrue(com.apexobd.app.ui.HudViewModel.shouldPersistTelemetrySample(nowMs = 2000L, lastPersistedMs = 1000L))
+    }
 }
